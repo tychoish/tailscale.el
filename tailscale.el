@@ -5,7 +5,7 @@
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: comm, hardware, network, tools
-;; URL: https://github.com/tychoish/tailscale
+;; URL: https://github.com/tychoish/tailscale.el
 
 ;;; Commentary:
 ;; Tailscale network status inspection, node IP copying, account switching,

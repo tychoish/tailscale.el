@@ -37,7 +37,7 @@ Add =tailscale= to your ELPAish bootstrap packages:
 Clone this repository and add it to your =load-path=:
 
 #+begin_src bash
-git clone https://github.com/tychoish/tailscale.git ~/src/tailscale
+git clone https://github.com/tychoish/tailscale.el.git ~/src/tailscale.el
 #+end_src
 
 #+begin_src emacs-lisp
