@@ -87,13 +87,19 @@ The transfer proceeds asynchronously in the background.
 :CUSTOM_ID: commands
 :END:
 
-| Command                 | Summary                                                      |
-|-------------------------+--------------------------------------------------------------|
-| =tailscale-status=      | Display interactive network status buffer.                   |
-| =tailscale-connect=     | Connect Tailscale daemon (~tailscale up~).                     |
-| =tailscale-disconnect=  | Disconnect Tailscale daemon (~tailscale down~).               |
-| =tailscale-copy-ip=     | Prompt for a node and copy its IP address to the kill ring.  |
-| =tailscale-file-send=   | Send file to a peer node via Taildrop asynchronously.        |
+| Command                    | Summary                                                      |
+|----------------------------+--------------------------------------------------------------|
+| =tailscale-status=         | Display interactive network status buffer.                   |
+| =tailscale-connect=        | Connect Tailscale daemon (~tailscale up~).                   |
+| =tailscale-disconnect=     | Disconnect Tailscale daemon (~tailscale down~).              |
+| =tailscale-copy-ip=        | Prompt for a node and copy its IP address to the kill ring.  |
+| =tailscale-file-send=      | Send file to a peer node via Taildrop asynchronously.        |
+| =tailscale-self-ipv4=      | Return the local node's first Tailscale IPv4 string.         |
+| =tailscale-magicdns-name=  | Return the local node's MagicDNS name without trailing dot.  |
+| =tailscale-cgnat-address-p= | Return non-nil when an IPv4 string or vector is in 100.64/10. |
+| =tailscale-serve-start=    | Expose a local HTTP port via ~tailscale serve --bg~.         |
+| =tailscale-serve-reset=    | Remove all ~tailscale serve~ configuration.                  |
+| =tailscale-serve-status=   | Return parsed ~tailscale serve status --json~ alist.         |
 
 * Development
 :PROPERTIES:

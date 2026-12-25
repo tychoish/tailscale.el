@@ -8,6 +8,10 @@
 (require 'ert)
 (require 'cl-lib)
 
+(add-to-list 'load-path
+             (expand-file-name
+              ".." (file-name-directory (or load-file-name buffer-file-name))))
+
 (require 'tailscale)
 
 (defvar test-tailscale-mock-json
@@ -72,6 +76,149 @@
   "Signaling error when tailscale binary is missing."
   (let ((tailscale-cli-executable "nonexistent-tailscale-binary"))
     (should-error (tailscale--exec "status") :type 'user-error)))
+
+(defmacro test-tailscale-with-exec (output &rest body)
+  "Run BODY with `tailscale--exec' mocked to return OUTPUT.
+The arguments of the last call are bound to `test-tailscale-args'."
+  (declare (indent 1))
+  `(let (test-tailscale-args)
+     (ignore test-tailscale-args)
+     (cl-letf (((symbol-function 'tailscale--exec)
+                (lambda (&rest args)
+                  (setq test-tailscale-args args)
+                  ,output)))
+       ,@body)))
+
+(ert-deftest test-tailscale-self-ipv4 ()
+  "Return the first IPv4 address from Self.TailscaleIPs."
+  (test-tailscale-with-exec
+      "{\"Self\": {\"TailscaleIPs\": [\"fd7a:115c:a1e0::1\", \"100.93.226.33\"]}}"
+    (should (equal "100.93.226.33" (tailscale-self-ipv4)))))
+
+(ert-deftest test-tailscale-self-ipv4-none ()
+  "Return nil when no IPv4 address or no Self node exists."
+  (test-tailscale-with-exec
+      "{\"Self\": {\"TailscaleIPs\": [\"fd7a:115c:a1e0::1\"]}}"
+    (should-not (tailscale-self-ipv4)))
+  (test-tailscale-with-exec "{}"
+    (should-not (tailscale-self-ipv4)))
+  (test-tailscale-with-exec ""
+    (should-not (tailscale-self-ipv4))))
+
+(ert-deftest test-tailscale-self-ipv4-unavailable ()
+  "Return nil when the tailscale CLI is unavailable."
+  (let ((tailscale-cli-executable "nonexistent-tailscale-binary"))
+    (should-not (tailscale-self-ipv4))
+    (should-not (tailscale-magicdns-name))))
+
+(ert-deftest test-tailscale-magicdns-name ()
+  "Strip the trailing dot from Self.DNSName."
+  (test-tailscale-with-exec
+      "{\"Self\": {\"DNSName\": \"laptop.tuna-ionian.ts.net.\"}}"
+    (should (equal "laptop.tuna-ionian.ts.net" (tailscale-magicdns-name))))
+  (test-tailscale-with-exec
+      "{\"Self\": {\"DNSName\": \"laptop.tuna-ionian.ts.net\"}}"
+    (should (equal "laptop.tuna-ionian.ts.net" (tailscale-magicdns-name))))
+  (test-tailscale-with-exec "{\"Self\": {\"DNSName\": \"\"}}"
+    (should-not (tailscale-magicdns-name)))
+  (test-tailscale-with-exec "{\"Self\": {}}"
+    (should-not (tailscale-magicdns-name))))
+
+(ert-deftest test-tailscale-cgnat-address-p-strings ()
+  "Classify dotted IPv4 strings against 100.64.0.0/10."
+  (should (tailscale-cgnat-address-p "100.64.0.0"))
+  (should (tailscale-cgnat-address-p "100.93.226.33"))
+  (should (tailscale-cgnat-address-p "100.127.255.255"))
+  (should-not (tailscale-cgnat-address-p "100.63.255.255"))
+  (should-not (tailscale-cgnat-address-p "100.128.0.0"))
+  (should-not (tailscale-cgnat-address-p "127.0.0.1"))
+  (should-not (tailscale-cgnat-address-p "192.168.1.10")))
+
+(ert-deftest test-tailscale-cgnat-address-p-vectors ()
+  "Classify `process-contact' style vectors, ignoring the port."
+  (should (tailscale-cgnat-address-p [100 80 39 36]))
+  (should (tailscale-cgnat-address-p [100 80 39 36 54321]))
+  (should-not (tailscale-cgnat-address-p [127 0 0 1 8080]))
+  (should-not (tailscale-cgnat-address-p [100 128 0 0 80])))
+
+(ert-deftest test-tailscale-cgnat-address-p-malformed ()
+  "Reject malformed input with nil."
+  (should-not (tailscale-cgnat-address-p nil))
+  (should-not (tailscale-cgnat-address-p ""))
+  (should-not (tailscale-cgnat-address-p "100.64.0"))
+  (should-not (tailscale-cgnat-address-p "100.64.0.0.1"))
+  (should-not (tailscale-cgnat-address-p "100.64.0.256"))
+  (should-not (tailscale-cgnat-address-p "100.64.x.1"))
+  (should-not (tailscale-cgnat-address-p "100.64.0.-1"))
+  (should-not (tailscale-cgnat-address-p " 100.64.0.1"))
+  (should-not (tailscale-cgnat-address-p 100))
+  (should-not (tailscale-cgnat-address-p [100 64 0]))
+  (should-not (tailscale-cgnat-address-p [100 64 0 1 2 3]))
+  (should-not (tailscale-cgnat-address-p [100 300 0 1]))
+  (should-not (tailscale-cgnat-address-p ["100" 64 0 1]))
+  ;; IPv6 vectors from `process-contact' have 8 or 9 elements.
+  (should-not (tailscale-cgnat-address-p [0 0 0 0 0 0 0 1 80])))
+
+(ert-deftest test-tailscale-serve-start-args ()
+  "Build `tailscale serve' arguments with and without a path."
+  (test-tailscale-with-exec ""
+    (should (equal "" (tailscale-serve-start 8080)))
+    (should (equal '("serve" "--bg" "http://127.0.0.1:8080")
+                   test-tailscale-args))
+    (tailscale-serve-start 3000 "/app")
+    (should (equal '("serve" "--bg" "--set-path" "/app"
+                     "http://127.0.0.1:3000")
+                   test-tailscale-args))
+    (tailscale-serve-start 3000 "")
+    (should (equal '("serve" "--bg" "http://127.0.0.1:3000")
+                   test-tailscale-args))))
+
+(ert-deftest test-tailscale-serve-start-returns-output ()
+  "Return the CLI output from `tailscale-serve-start'."
+  (test-tailscale-with-exec "Available within your tailnet\n"
+    (should (equal "Available within your tailnet\n"
+                   (tailscale-serve-start 8080)))))
+
+(ert-deftest test-tailscale-serve-start-invalid-port ()
+  "Reject invalid ports without calling the CLI."
+  (test-tailscale-with-exec ""
+    (should-error (tailscale-serve-start 0) :type 'user-error)
+    (should-error (tailscale-serve-start 70000) :type 'user-error)
+    (should-error (tailscale-serve-start "8080") :type 'user-error)
+    (should-not test-tailscale-args)))
+
+(ert-deftest test-tailscale-serve-reset ()
+  "Invoke `tailscale serve reset'."
+  (test-tailscale-with-exec ""
+    (tailscale-serve-reset)
+    (should (equal '("serve" "reset") test-tailscale-args))))
+
+(ert-deftest test-tailscale-serve-status ()
+  "Parse `tailscale serve status --json' output into an alist."
+  (test-tailscale-with-exec
+      "{\"TCP\": {\"443\": {\"HTTPS\": true}},
+        \"Web\": {\"laptop.tuna-ionian.ts.net:443\":
+                  {\"Handlers\": {\"/\": {\"Proxy\": \"http://127.0.0.1:8080\"}}}}}"
+    (let* ((data (tailscale-serve-status))
+           (web (map-elt data 'Web)))
+      (should (equal '("serve" "status" "--json") test-tailscale-args))
+      (should (equal 'laptop.tuna-ionian.ts.net:443 (caar web)))
+      (should (equal "http://127.0.0.1:8080"
+                     (map-elt (cdar (map-elt (cdar web) 'Handlers))
+                              'Proxy)))
+      (should (string-match-p "laptop.tuna-ionian.ts.net:443"
+                              (tailscale--serve-status-summary data))))))
+
+(ert-deftest test-tailscale-serve-status-empty ()
+  "Return nil for empty or unparseable serve status output."
+  (test-tailscale-with-exec ""
+    (should-not (tailscale-serve-status)))
+  (test-tailscale-with-exec "{}\n"
+    (should-not (tailscale-serve-status))
+    (should (equal "No serve configuration"
+                   (tailscale--serve-status-summary nil))))
+  (test-tailscale-with-exec "not json"
+    (should-not (tailscale-serve-status))))
 
 (provide 'test-tailscale)
 ;;; test-tailscale.el ends here

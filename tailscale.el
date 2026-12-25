@@ -2,7 +2,7 @@
 
 ;; Author: sam kleinman <sam@tychoish.com>
 ;; Maintainer: sam kleinman <sam@tychoish.com>
-;; Version: 0.1.0
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: comm, hardware, network, tools
 ;; URL: https://github.com/tychoish/tailscale.el
@@ -10,11 +10,18 @@
 ;;; Commentary:
 ;; Tailscale network status inspection, node IP copying, account switching,
 ;; file sending (Taildrop), and daemon connect/disconnect controls.
+;;
+;; Also provides reusable tailnet primitives for other packages: the
+;; local node's Tailscale IPv4 address and MagicDNS name, a CGNAT
+;; (100.64.0.0/10) address predicate, and `tailscale serve' controls.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'json)
+(require 'map)
+(require 'seq)
+(require 'subr-x)
 
 (defgroup tailscale nil
   "Tailscale network management and inspection."
@@ -154,6 +161,141 @@
                  (if (= (process-exit-status proc) 0)
                      (message "[tailscale] Sent %s to %s via Taildrop" (file-name-nondirectory file) target-node)
                    (message "[tailscale] Failed to send file via Taildrop"))))))
+
+;;; Tailnet primitives
+
+(defun tailscale--self ()
+  "Return the Self node alist from `tailscale status --json'.
+Return nil when the CLI is unavailable or reports no Self node."
+  (ignore-error user-error
+    (map-elt (tailscale-status-json) 'Self)))
+
+(defun tailscale-self-ipv4 ()
+  "Return the first IPv4 address of the local Tailscale node.
+The address is a dotted-quad string taken from Self.TailscaleIPs.
+Return nil when no IPv4 address is present or Tailscale is
+unavailable."
+  (when-let* ((self (tailscale--self))
+              (ips (map-elt self 'TailscaleIPs)))
+    (seq-find #'tailscale--ipv4-string-p ips)))
+
+(defun tailscale-magicdns-name ()
+  "Return the MagicDNS name of the local Tailscale node.
+The trailing dot of Self.DNSName is removed.  Return nil when the
+name is absent or Tailscale is unavailable."
+  (when-let* ((self (tailscale--self))
+              (name (map-elt self 'DNSName))
+              ((stringp name))
+              (stripped (string-remove-suffix "." name))
+              ((not (string-empty-p stripped))))
+    stripped))
+
+(defun tailscale--octet-p (value)
+  "Return non-nil when VALUE is an integer in the range 0-255."
+  (and (natnump value) (<= value 255)))
+
+(defun tailscale--parse-ipv4-string (addr)
+  "Parse dotted-quad ADDR into a list of four octets, or nil."
+  (when-let* (((stringp addr))
+              (parts (split-string addr "\\."))
+              ((= (length parts) 4))
+              ((seq-every-p (lambda (part)
+                              (string-match-p "\\`[0-9]\\{1,3\\}\\'" part))
+                            parts))
+              (octets (seq-map #'string-to-number parts))
+              ((seq-every-p #'tailscale--octet-p octets)))
+    octets))
+
+(defun tailscale--ipv4-string-p (addr)
+  "Return non-nil when ADDR is a well-formed dotted-quad IPv4 string."
+  (and (tailscale--parse-ipv4-string addr) t))
+
+(defun tailscale--address-octets (addr)
+  "Return the four IPv4 octets of ADDR as a list, or nil.
+ADDR is a dotted-quad string or a 4- or 5-element vector as
+returned by `process-contact'; a trailing port element is ignored."
+  (cond
+   ((stringp addr) (tailscale--parse-ipv4-string addr))
+   ((and (vectorp addr) (memq (length addr) '(4 5)))
+    (when-let* ((octets (append (seq-take addr 4) nil))
+                ((seq-every-p #'tailscale--octet-p octets)))
+      octets))))
+
+(defun tailscale-cgnat-address-p (addr)
+  "Return non-nil when ADDR is in the CGNAT range 100.64.0.0/10.
+ADDR is a dotted-quad IPv4 string, or a 4- or 5-element vector as
+returned by `process-contact' with :remote (the port is ignored).
+Malformed input yields nil.  This is a pure function; it does not
+invoke the Tailscale CLI."
+  (pcase (tailscale--address-octets addr)
+    (`(100 ,second ,_ ,_) (<= 64 second 127))))
+
+(defun tailscale--valid-port-p (port)
+  "Return non-nil when PORT is an integer TCP port in 1-65535."
+  (and (integerp port) (<= 1 port 65535)))
+
+(defun tailscale--serve-start-args (port &optional path)
+  "Return the CLI argument list to serve local PORT, optionally at PATH."
+  (append '("serve" "--bg")
+          (when (and path (not (string-empty-p path)))
+            (list "--set-path" path))
+          (list (format "http://127.0.0.1:%d" port))))
+
+;;;###autoload
+(defun tailscale-serve-start (port &optional path)
+  "Expose local HTTP PORT on the tailnet via `tailscale serve --bg'.
+When PATH is non-nil and non-empty, mount the proxy at PATH with
+`--set-path'.  Return the CLI output string."
+  (interactive
+   (list (read-number "Local port to serve: ")
+         (let ((path (read-string "Mount path (empty for /): ")))
+           (unless (string-empty-p path) path))))
+  (unless (tailscale--valid-port-p port)
+    (user-error "Invalid port: %S" port))
+  (let ((output (apply #'tailscale--exec
+                       (tailscale--serve-start-args port path))))
+    (message "[tailscale] %s"
+             (if (string-empty-p (string-trim output))
+                 (format "Serving http://127.0.0.1:%d" port)
+               (string-trim output)))
+    output))
+
+;;;###autoload
+(defun tailscale-serve-reset ()
+  "Remove all `tailscale serve' configuration (`tailscale serve reset').
+Return the CLI output string."
+  (interactive)
+  (let ((output (tailscale--exec "serve" "reset")))
+    (message "[tailscale] %s"
+             (if (string-empty-p (string-trim output))
+                 "Serve configuration reset"
+               (string-trim output)))
+    output))
+
+;;;###autoload
+(defun tailscale-serve-status ()
+  "Return `tailscale serve status --json' parsed as an alist.
+Return nil when there is no serve configuration or the output
+cannot be parsed.  Interactively, display a short summary."
+  (interactive)
+  (let* ((output (string-trim (tailscale--exec "serve" "status" "--json")))
+         (data (unless (string-empty-p output)
+                 (ignore-errors
+                   (json-parse-string output
+                                      :object-type 'alist
+                                      :array-type 'list)))))
+    (when (called-interactively-p 'interactive)
+      (message "[tailscale] %s" (tailscale--serve-status-summary data)))
+    data))
+
+(defun tailscale--serve-status-summary (data)
+  "Return a one-line summary string of serve status DATA."
+  (if-let* ((web (map-elt data 'Web)))
+      (format "Serving: %s"
+              (string-join (seq-map (lambda (entry) (format "%s" (car entry)))
+                                    web)
+                           ", "))
+    "No serve configuration"))
 
 (defvar-keymap tailscale-mode-map
   :doc "Keymap for `tailscale-mode'."
