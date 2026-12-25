@@ -3,7 +3,7 @@
 ;; Author: sam kleinman <sam@tychoish.com>
 ;; Maintainer: sam kleinman <sam@tychoish.com>
 ;; Version: 0.2.0
-;; Package-Requires: ((emacs "29.1"))
+;; Package-Requires: ((emacs "29.1") (logx "0.2.0"))
 ;; Keywords: comm, hardware, network, tools
 ;; URL: https://github.com/tychoish/tailscale.el
 
@@ -19,6 +19,7 @@
 
 (require 'cl-lib)
 (require 'json)
+(require 'logx)
 (require 'map)
 (require 'seq)
 (require 'subr-x)
@@ -112,17 +113,19 @@
 (defun tailscale-connect ()
   "Connect Tailscale daemon (`tailscale up')."
   (interactive)
-  (message "[tailscale] Connecting...")
-  (let ((output (tailscale--exec "up")))
-    (message "[tailscale] %s" (if (string-empty-p output) "Connected" output))))
+  (logx-echo "tailscale: Connecting...")
+  (let* ((output (string-trim (tailscale--exec "up")))
+         (msg (if (string-empty-p output) "Connected" output)))
+    (logx-info :cat 'tailscale :msg msg :echo t)))
 
 ;;;###autoload
 (defun tailscale-disconnect ()
   "Disconnect Tailscale daemon (`tailscale down')."
   (interactive)
-  (message "[tailscale] Disconnecting...")
-  (let ((output (tailscale--exec "down")))
-    (message "[tailscale] %s" (if (string-empty-p output) "Disconnected" output))))
+  (logx-echo "tailscale: Disconnecting...")
+  (let* ((output (string-trim (tailscale--exec "down")))
+         (msg (if (string-empty-p output) "Disconnected" output)))
+    (logx-info :cat 'tailscale :msg msg :echo t)))
 
 ;;;###autoload
 (defun tailscale-copy-ip ()
@@ -138,7 +141,10 @@
          (ip (cdr (assoc selected choices))))
     (when ip
       (kill-new ip)
-      (message "[tailscale] Copied IP %s to kill ring" ip))))
+      (logx-info :cat 'tailscale
+                 :msg (format "Copied IP %s to kill ring" ip)
+                 :ip ip
+                 :echo t))))
 
 ;;;###autoload
 (defun tailscale-file-send (file target-node)
@@ -151,16 +157,30 @@
                                               (tailscale-nodes))))))
   (unless (file-exists-p file)
     (user-error "File `%s' does not exist" file))
-  (message "[tailscale] Sending %s to %s..." (file-name-nondirectory file) target-node)
-  (make-process
-   :name "tailscale-file-send"
-   :buffer "*tailscale-file-send*"
-   :command (list tailscale-cli-executable "file" "cp" (expand-file-name file) (format "%s:" target-node))
-   :sentinel (lambda (proc _event)
-               (when (memq (process-status proc) '(exit signal))
-                 (if (= (process-exit-status proc) 0)
-                     (message "[tailscale] Sent %s to %s via Taildrop" (file-name-nondirectory file) target-node)
-                   (message "[tailscale] Failed to send file via Taildrop"))))))
+  (let ((name (file-name-nondirectory file)))
+    (logx-echo "tailscale: Sending %s to %s..." name target-node)
+    (make-process
+     :name "tailscale-file-send"
+     :buffer "*tailscale-file-send*"
+     :command (list tailscale-cli-executable "file" "cp"
+                    (expand-file-name file) (format "%s:" target-node))
+     :sentinel (lambda (proc _event)
+                 (when (memq (process-status proc) '(exit signal))
+                   (let ((status (process-exit-status proc)))
+                     (if (= status 0)
+                         (logx-info :cat 'tailscale.taildrop
+                                    :msg (format "Sent %s to %s via Taildrop"
+                                                 name target-node)
+                                    :file name
+                                    :target target-node
+                                    :echo t)
+                       (logx-error :cat 'tailscale.taildrop
+                                   :msg (format "Failed to send %s to %s via Taildrop"
+                                                name target-node)
+                                   :file name
+                                   :target target-node
+                                   :exit-status status
+                                   :echo t))))))))
 
 ;;; Tailnet primitives
 
@@ -252,12 +272,17 @@ When PATH is non-nil and non-empty, mount the proxy at PATH with
            (unless (string-empty-p path) path))))
   (unless (tailscale--valid-port-p port)
     (user-error "Invalid port: %S" port))
-  (let ((output (apply #'tailscale--exec
-                       (tailscale--serve-start-args port path))))
-    (message "[tailscale] %s"
-             (if (string-empty-p (string-trim output))
-                 (format "Serving http://127.0.0.1:%d" port)
-               (string-trim output)))
+  (let* ((output (apply #'tailscale--exec
+                        (tailscale--serve-start-args port path)))
+         (trimmed (string-trim output))
+         (msg (if (string-empty-p trimmed)
+                  (format "Serving http://127.0.0.1:%d" port)
+                trimmed)))
+    (logx-info :cat 'tailscale.serve
+               :msg msg
+               :port port
+               :path path
+               :echo t)
     output))
 
 ;;;###autoload
@@ -265,11 +290,12 @@ When PATH is non-nil and non-empty, mount the proxy at PATH with
   "Remove all `tailscale serve' configuration (`tailscale serve reset').
 Return the CLI output string."
   (interactive)
-  (let ((output (tailscale--exec "serve" "reset")))
-    (message "[tailscale] %s"
-             (if (string-empty-p (string-trim output))
-                 "Serve configuration reset"
-               (string-trim output)))
+  (let* ((output (tailscale--exec "serve" "reset"))
+         (trimmed (string-trim output))
+         (msg (if (string-empty-p trimmed)
+                  "Serve configuration reset"
+                trimmed)))
+    (logx-info :cat 'tailscale.serve :msg msg :echo t)
     output))
 
 ;;;###autoload
@@ -285,7 +311,7 @@ cannot be parsed.  Interactively, display a short summary."
                                       :object-type 'alist
                                       :array-type 'list)))))
     (when (called-interactively-p 'interactive)
-      (message "[tailscale] %s" (tailscale--serve-status-summary data)))
+      (logx-echo "tailscale: %s" (tailscale--serve-status-summary data)))
     data))
 
 (defun tailscale--serve-status-summary (data)
